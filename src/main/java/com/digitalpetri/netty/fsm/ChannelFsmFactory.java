@@ -12,6 +12,7 @@ package com.digitalpetri.netty.fsm;
 
 import static com.digitalpetri.netty.fsm.ChannelFsm.KEY_CF;
 import static com.digitalpetri.netty.fsm.ChannelFsm.KEY_DF;
+import static com.digitalpetri.netty.fsm.ChannelFsm.KEY_DR;
 import static com.digitalpetri.netty.fsm.ChannelFsm.KEY_RD;
 import static com.digitalpetri.netty.fsm.ChannelFsm.KEY_RDF;
 import static com.digitalpetri.netty.fsm.ChannelFsm.KEY_RS;
@@ -23,6 +24,7 @@ import com.digitalpetri.fsm.dsl.FsmBuilder;
 import com.digitalpetri.fsm.dsl.Transition;
 import com.digitalpetri.netty.fsm.ChannelFsm.ConnectFuture;
 import com.digitalpetri.netty.fsm.ChannelFsm.DisconnectFuture;
+import com.digitalpetri.netty.fsm.ChannelFsm.DisconnectRequested;
 import com.digitalpetri.netty.fsm.Scheduler.Cancellable;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -31,6 +33,7 @@ import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -202,12 +205,15 @@ public class ChannelFsmFactory {
 
     fb.onInternalTransition(State.Connecting)
         .via(Event.Disconnect.class)
-        .execute(ChannelFsmFactory::shelveRequest);
+        .execute(ChannelFsmFactory::shelveDisconnectWhileConnecting);
 
     fb.onTransitionFrom(State.Connecting)
         .to(s -> s != State.Connecting)
         .viaAny()
-        .execute(ChannelFsmFactory::processShelvedRequests);
+        .execute(ctx -> {
+          KEY_DR.remove(ctx);
+          processShelvedRequests(ctx);
+        });
 
     fb.onTransitionFrom(State.Connecting)
         .to(s -> s != State.Connecting)
@@ -573,12 +579,15 @@ public class ChannelFsmFactory {
 
     fb.onInternalTransition(State.Reconnecting)
         .via(Event.Disconnect.class)
-        .execute(ChannelFsmFactory::shelveRequest);
+        .execute(ChannelFsmFactory::shelveDisconnectWhileConnecting);
 
     fb.onTransitionFrom(State.Reconnecting)
         .to(s -> s != State.Reconnecting)
         .viaAny()
-        .execute(ChannelFsmFactory::processShelvedRequests);
+        .execute(ctx -> {
+          KEY_DR.remove(ctx);
+          processShelvedRequests(ctx);
+        });
 
     fb.onTransitionFrom(State.Reconnecting)
         .to(State.Connected)
@@ -597,12 +606,28 @@ public class ChannelFsmFactory {
     // The ConnectFuture of the connection this attempt is for.
     ConnectFuture cf = KEY_CF.get(ctx);
 
+    // Completed if a Disconnect is shelved behind this attempt, even before connect() is called.
+    // Only DisconnectAwareChannelActions are told, so only their attempts get one.
+    DisconnectRequested disconnectRequested =
+        config.getChannelActions() instanceof DisconnectAwareChannelActions
+            ? new DisconnectRequested()
+            : null;
+
+    if (disconnectRequested != null) {
+      KEY_DR.set(ctx, disconnectRequested);
+    }
+
     config.getExecutor().execute(() -> {
       // Only ConnectSuccess or ConnectFailure ends a connect attempt, and Disconnect waits for
       // the attempt to end, so turn a connect() that throws or returns null into a failure.
       CompletableFuture<Channel> connectFuture;
       try {
-        connectFuture = config.getChannelActions().connect(ctx);
+        if (disconnectRequested != null) {
+          var actions = (DisconnectAwareChannelActions) config.getChannelActions();
+          connectFuture = actions.connect(ctx, disconnectRequested.future.minimalCompletionStage());
+        } else {
+          connectFuture = config.getChannelActions().connect(ctx);
+        }
       } catch (Throwable t) {
         connectFuture = CompletableFuture.failedFuture(t);
       }
@@ -784,6 +809,27 @@ public class ChannelFsmFactory {
   private static void shelveRequest(ActionContext<State, Event> ctx) {
     KEY_RS.set(ctx, Boolean.TRUE);
     ctx.shelveEvent(ctx.event());
+  }
+
+  /**
+   * Shelve a Disconnect until the pending connect attempt ends, and tell the attempt that a
+   * Disconnect is waiting for it, so it can end sooner.
+   *
+   * <p>This completes the attempt's signal here, in event order, without a task of its own.
+   * Dependents that run synchronously run under the FSM's lock, which
+   * {@link DisconnectAwareChannelActions#connect(FsmContext, CompletionStage)} tells
+   * implementations to avoid.
+   *
+   * @param ctx the {@link ActionContext}.
+   */
+  private static void shelveDisconnectWhileConnecting(ActionContext<State, Event> ctx) {
+    shelveRequest(ctx);
+
+    DisconnectRequested disconnectRequested = KEY_DR.get(ctx);
+
+    if (disconnectRequested != null) {
+      disconnectRequested.future.complete(null);
+    }
   }
 
   private static boolean isRequestShelved(FsmContext<State, Event> ctx) {
