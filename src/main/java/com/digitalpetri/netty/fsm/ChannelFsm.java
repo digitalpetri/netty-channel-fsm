@@ -211,12 +211,23 @@ public class ChannelFsm {
   static final FsmContext.Key<Boolean> KEY_RS =
       new FsmContext.Key<>("requestShelved", Boolean.class);
 
+  static final FsmContext.Key<DisconnectRequested> KEY_DR =
+      new FsmContext.Key<>("disconnectRequested", DisconnectRequested.class);
+
   static class ConnectFuture {
 
     final CompletableFuture<Channel> future = new CompletableFuture<>();
   }
 
   static class DisconnectFuture {
+
+    final CompletableFuture<Void> future = new CompletableFuture<>();
+  }
+
+  /**
+   * The signal passed to a connect attempt, completed when a Disconnect is shelved behind it.
+   */
+  static class DisconnectRequested {
 
     final CompletableFuture<Void> future = new CompletableFuture<>();
   }
